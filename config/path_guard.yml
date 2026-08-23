@@ -1,0 +1,6 @@
+# path-guard settings. Keys are read by pg_cfg_get in lib/guard.sh.
+separator: ":"
+dedupe: true
+warn_missing: true
+strict: false
+report_format: text
