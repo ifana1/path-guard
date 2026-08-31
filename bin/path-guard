@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# path-guard: deduplicate PATH entries and flag directories that vanished.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=../lib/guard.sh
+. "$ROOT_DIR/lib/guard.sh"
+
+usage() {
+  cat <<'USAGE'
+path-guard - clean up a PATH-style string
+
+usage: path-guard [options]
+
+  --path STRING       PATH-like string to inspect (default: $PATH)
+  --config FILE       settings file (default: config/path_guard.yml)
+  --format text|json  report format (default: text)
+  --dry-run           print only the cleaned string
+  --strict            exit 1 when a kept directory is missing
+  -h, --help          show this text
+  -V, --version       print the version
+USAGE
+}
+
+main() {
+  local config="$ROOT_DIR/config/path_guard.yml"
+  local format="" target="${PATH:-}" label="PATH"
+  local dry_run=0 strict=0
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --config) config="${2:?--config needs a value}"; shift 2 ;;
+      --path) target="${2:?--path needs a value}"; label="--path"; shift 2 ;;
+      --format) format="${2:?--format needs a value}"; shift 2 ;;
+      --dry-run) dry_run=1; shift ;;
+      --strict) strict=1; shift ;;
+      -h|--help) usage; return 0 ;;
+      -V|--version) printf 'path-guard %s\n' "$PG_VERSION"; return 0 ;;
+      *) printf 'path-guard: unknown option %s\n' "$1" >&2; usage >&2; return 2 ;;
+    esac
+  done
+
+  local sep dedupe warn
+  sep="$(pg_cfg_get "$config" separator ':')"
+  [ -n "$sep" ] || sep=':'
+  dedupe="$(pg_cfg_get "$config" dedupe 'true')"
+  warn="$(pg_cfg_get "$config" warn_missing 'true')"
+  if [ -z "$format" ]; then
+    format="$(pg_cfg_get "$config" report_format 'text')"
+  fi
+  if [ "$strict" -eq 0 ] && [ "$(pg_cfg_get "$config" strict 'false')" = "true" ]; then
+    strict=1
+  fi
+
+  case "$format" in
+    text|json) ;;
+    *) printf 'path-guard: unsupported format %s\n' "$format" >&2; return 2 ;;
+  esac
+
+  local -a raw=()
+  mapfile -t raw < <(pg_entries "$target" "$sep")
+
+  local -a kept=() dropped=() missing=() report=()
+  local -A seen=()
+  local entry
+  for entry in ${raw[@]+"${raw[@]}"}; do
+    entry="$(pg_normalize "$entry")"
+    if [ "$dedupe" = "true" ] && [ -n "${seen[$entry]:-}" ]; then
+      dropped+=("$entry")
+      report+=("drop  $entry (duplicate)")
+      continue
+    fi
+    seen["$entry"]=1
+    if [ "$warn" = "true" ] && [ ! -d "$entry" ]; then
+      missing+=("$entry")
+      report+=("warn  $entry (missing)")
+    else
+      report+=("keep  $entry")
+    fi
+    kept+=("$entry")
+  done
+
+  local joined=""
+  if [ "${#kept[@]}" -gt 0 ]; then
+    joined="$(pg_join "$sep" "${kept[@]}")"
+  fi
+
+  if [ "$dry_run" -eq 1 ]; then
+    printf '%s\n' "$joined"
+  elif [ "$format" = "json" ]; then
+    local kept_json="[]" dropped_json="[]" missing_json="[]" dry_json="false"
+    [ "${#kept[@]}" -eq 0 ] || kept_json="$(pg_json_list "${kept[@]}")"
+    [ "${#dropped[@]}" -eq 0 ] || dropped_json="$(pg_json_list "${dropped[@]}")"
+    [ "${#missing[@]}" -eq 0 ] || missing_json="$(pg_json_list "${missing[@]}")"
+    [ "$dry_run" -eq 0 ] || dry_json="true"
+    printf '{"source":"%s","separator":"%s","clean":"%s","kept":%s,"dropped":%s,"missing":%s,"dry_run":%s}\n' \
+      "$(pg_json_escape "$label")" "$(pg_json_escape "$sep")" "$(pg_json_escape "$joined")" \
+      "$kept_json" "$dropped_json" "$missing_json" "$dry_json"
+  else
+    for entry in ${report[@]+"${report[@]}"}; do
+      printf '%s\n' "$entry"
+    done
+    printf 'clean %s\n' "$joined"
+  fi
+
+  if [ "$strict" -eq 1 ] && [ "${#missing[@]}" -gt 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
+main "$@"
